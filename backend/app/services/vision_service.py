@@ -532,7 +532,10 @@ def analyze_pose_video(video_bytes: bytes) -> dict[str, Any]:
         raise ValueError("MediaPipe is unavailable; pose analysis cannot run.")
 
     legacy_solutions = getattr(mp, "solutions", None)
-    if legacy_solutions is not None and hasattr(legacy_solutions, "pose"):
+    legacy_video_mode = (
+        legacy_solutions is not None and hasattr(legacy_solutions, "pose")
+    )
+    if legacy_video_mode:
         model_path = ""
     else:
         model_path = _configured_pose_model_path()
@@ -557,7 +560,7 @@ def analyze_pose_video(video_bytes: bytes) -> dict[str, Any]:
         if duration_seconds < 0.5 or duration_seconds > 60.0:
             raise ValueError("Record a continuous assessment video of 0.5–60 seconds.")
 
-        if legacy_solutions is not None and hasattr(legacy_solutions, "pose"):
+        if legacy_video_mode:
             detector = legacy_solutions.pose.Pose(
                 static_image_mode=False,
                 model_complexity=1,
@@ -566,6 +569,7 @@ def analyze_pose_video(video_bytes: bytes) -> dict[str, Any]:
             )
 
         frame_index = 0
+        previous_timestamp_ms: Optional[float] = None
         while True:
             success, frame = capture.read()
             if not success:
@@ -573,9 +577,18 @@ def analyze_pose_video(video_bytes: bytes) -> dict[str, Any]:
             timestamp_ms = float(capture.get(cv2.CAP_PROP_POS_MSEC))
             if not np.isfinite(timestamp_ms) or timestamp_ms <= 0:
                 timestamp_ms = frame_index * 1000.0 / fps
+            if (
+                previous_timestamp_ms is not None
+                and timestamp_ms <= previous_timestamp_ms
+            ):
+                timestamp_ms = max(
+                    frame_index * 1000.0 / fps,
+                    previous_timestamp_ms + 1000.0 / fps,
+                )
+            previous_timestamp_ms = timestamp_ms
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-            if detector is not None:
+            if legacy_video_mode:
                 result = detector.process(rgb)
                 pose_landmarks = (
                     result.pose_landmarks.landmark

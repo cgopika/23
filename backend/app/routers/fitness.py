@@ -278,6 +278,11 @@ def analyze_pose_sequence(payload: AnalyzePoseSequenceRequest):
             "data": {
                 "test_id": "vertical_jump",
                 "result_value": result["jump_height_cm"],
+                "jump_height_cm": result["jump_height_cm"],
+                "flight_time_seconds": result["flight_time_seconds"],
+                "assessment_status": result["attempt_status"],
+                "takeoff_timestamp_ms": result["takeoff_timestamp_ms"],
+                "landing_timestamp_ms": result["landing_timestamp_ms"],
                 "unit": "cm",
                 "calibrated": True,
                 "ai_assessment": True,
@@ -346,6 +351,11 @@ async def analyze_vertical_jump_video(
         "data": {
             "test_id": "vertical_jump",
             "result_value": result["jump_height_cm"],
+            "jump_height_cm": result["jump_height_cm"],
+            "flight_time_seconds": result["flight_time_seconds"],
+            "assessment_status": result["attempt_status"],
+            "takeoff_timestamp_ms": result["takeoff_timestamp_ms"],
+            "landing_timestamp_ms": result["landing_timestamp_ms"],
             "unit": "cm",
             "calibrated": True,
             "ai_assessment": True,

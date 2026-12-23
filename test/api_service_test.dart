@@ -153,4 +153,63 @@ void main() {
       ),
     );
   });
+
+  test('multipart analysis reports backend validation failures', () async {
+    final service = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient(
+        (_) async => http.Response(
+          '{"success":false,"message":"No takeoff was detected."}',
+          422,
+        ),
+      ),
+    );
+
+    await expectLater(
+      service.postMultipart(
+        '/api/fitness-assessment/analyze-video/vertical-jump',
+        fields: const {},
+        fileBytes: [1, 2, 3],
+        fileField: 'video',
+        fileName: 'jump.mp4',
+        contentType: 'video/mp4',
+      ),
+      throwsA(
+        isA<ApiException>()
+            .having((error) => error.statusCode, 'statusCode', 422)
+            .having((error) => error.kind, 'kind', ApiFailureKind.http)
+            .having(
+              (error) => error.message,
+              'message',
+              'No takeoff was detected.',
+            ),
+      ),
+    );
+  });
+
+  test('multipart analysis classifies request timeouts', () async {
+    final service = ApiService(
+      baseUrl: 'http://127.0.0.1:8000',
+      client: MockClient((_) => Completer<http.Response>().future),
+    );
+
+    await expectLater(
+      service.postMultipart(
+        '/api/fitness-assessment/analyze-video/vertical-jump',
+        fields: const {},
+        fileBytes: [1, 2, 3],
+        fileField: 'video',
+        fileName: 'jump.mp4',
+        contentType: 'video/mp4',
+        requestTimeout: const Duration(milliseconds: 5),
+      ),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.kind,
+          'kind',
+          ApiFailureKind.timeout,
+        ),
+      ),
+    );
+  });
 }

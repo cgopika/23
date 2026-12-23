@@ -104,7 +104,7 @@ def calculate_vertical_jump_height(
 def analyze_vertical_jump_sequence(
     observations: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Detects a complete two-foot jump from timestamped, visible pose landmarks."""
+    """Detects a complete jump using the most consistently visible leg."""
     if len(observations) < 12:
         return {
             "detected": False,
@@ -112,138 +112,136 @@ def analyze_vertical_jump_sequence(
             "reason": "Record at least 12 clear frames including standing and landing.",
         }
 
-    def point(
-        frame: dict[str, Any], name: str
-    ) -> Optional[tuple[float, float]]:
+    def point(frame: dict[str, Any], name: str) -> Optional[tuple[float, float]]:
         landmark = frame.get("landmarks", {}).get(name)
-        if not landmark or float(landmark.get("visibility", 0.0)) < 0.50:
+        if not landmark:
             return None
-        x = float(landmark.get("x", -1.0))
-        y = float(landmark.get("y", -1.0))
+        try:
+            visibility = float(landmark.get("visibility", 0.0))
+            x = float(landmark.get("x", -1.0))
+            y = float(landmark.get("y", -1.0))
+        except (TypeError, ValueError):
+            return None
+        if visibility < 0.50:
+            return None
         if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
             return None
         return (x, y)
 
-    def timestamp(frame: dict[str, Any]) -> Optional[float]:
+    timestamps: list[float] = []
+    for frame in observations:
         value = frame.get("timestamp_ms")
-        return float(value) if isinstance(value, (int, float)) else None
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            return {
+                "detected": False,
+                "attempt_status": "invalid",
+                "reason": "Video frame timestamps are missing or invalid.",
+            }
+        timestamps.append(float(value))
 
-    valid: list[tuple[int, float, float, float, float, float]] = []
-    missing_foot_frames = 0
-    consecutive_invalid = 0
-    max_consecutive_invalid = 0
-    blurry_frames = 0
-    for index, frame in enumerate(observations):
-        left_ankle = point(frame, "left_ankle")
-        right_ankle = point(frame, "right_ankle")
-        left_foot = point(frame, "left_foot_index")
-        right_foot = point(frame, "right_foot_index")
-        time_ms = timestamp(frame)
-        feet_ok = (
-            left_ankle is not None
-            and right_ankle is not None
-            and left_foot is not None
-            and right_foot is not None
-            and time_ms is not None
-        )
-        if not feet_ok:
-            missing_foot_frames += 1
-            consecutive_invalid += 1
-            max_consecutive_invalid = max(max_consecutive_invalid, consecutive_invalid)
-            continue
-        if frame.get("frame_quality", {}).get("ok") is False:
-            blurry_frames += 1
-            # Tolerate up to 2 brief motion-blurred frames during a fast jump;
-            # reject only when focus/lighting is persistently poor.
-            consecutive_invalid += 1
-            max_consecutive_invalid = max(max_consecutive_invalid, consecutive_invalid)
-            if consecutive_invalid <= 2 and blurry_frames <= max(2, round(len(observations) * 0.2)):
-                valid.append(
-                    (
-                        index,
-                        time_ms,
-                        left_ankle[1],
-                        right_ankle[1],
-                        left_foot[1],
-                        right_foot[1],
-                    )
-                )
-            continue
-        consecutive_invalid = 0
-        valid.append(
-            (
-                index,
-                time_ms,
-                left_ankle[1],
-                right_ankle[1],
-                left_foot[1],
-                right_foot[1],
-            )
-        )
-
-    valid_ratio = len(valid) / max(1, len(observations))
-    if len(valid) < 12:
-        return {
-            "detected": False,
-            "attempt_status": "invalid",
-            "reason": "Both ankles and feet must remain clearly visible throughout the jump. Step back and try again.",
-        }
-    if valid_ratio < 0.80 or max_consecutive_invalid > 3:
-        return {
-            "detected": False,
-            "attempt_status": "invalid",
-            "reason": (
-                "Both ankles and feet moved out of view or lost focus during the jump. "
-                "Step back slightly, ensure bright lighting, and keep both feet inside the frame."
-            ),
-            "valid_frame_ratio": round(valid_ratio, 3),
-            "missing_foot_frames": missing_foot_frames,
-        }
-
-    times = [entry[1] for entry in valid]
-    if any(later <= earlier for earlier, later in zip(times, times[1:])):
+    if any(later <= earlier for earlier, later in zip(timestamps, timestamps[1:])):
         return {
             "detected": False,
             "attempt_status": "invalid",
             "reason": "Video frame timestamps are missing or out of order.",
         }
-    if any(later - earlier > 350 for earlier, later in zip(times, times[1:])):
+    if any(later - earlier > 350 for earlier, later in zip(timestamps, timestamps[1:])):
         return {
             "detected": False,
             "attempt_status": "invalid",
             "reason": "Too many frames were lost during the jump (gap over 350 ms). Repeat with a steady camera.",
         }
 
+    foot_landmarks = ("ankle", "heel", "foot_index")
+    side_samples: dict[str, list[Optional[tuple[int, float, float, int]]]] = {}
+    side_scores: dict[str, tuple[int, int]] = {}
+    for side in ("left", "right"):
+        samples: list[Optional[tuple[int, float, float, int]]] = []
+        supporting_landmarks = 0
+        for index, frame in enumerate(observations):
+            quality = frame.get("frame_quality") or {}
+            if quality.get("ok") is False:
+                samples.append(None)
+                continue
+            ys = [
+                landmark[1]
+                for landmark in (
+                    point(frame, f"{side}_{landmark_name}")
+                    for landmark_name in foot_landmarks
+                )
+                if landmark is not None
+            ]
+            if not ys:
+                samples.append(None)
+                continue
+            supporting_landmarks += len(ys)
+            samples.append(
+                (index, timestamps[index], statistics.median(ys), len(ys))
+            )
+        side_samples[side] = samples
+        side_scores[side] = (
+            sum(sample is not None for sample in samples),
+            supporting_landmarks,
+        )
+
+    tracked_side = max(("left", "right"), key=lambda side: side_scores[side])
+    valid = [
+        sample for sample in side_samples[tracked_side] if sample is not None
+    ]
+    valid_ratio = len(valid) / len(observations)
+    missing_foot_frames = len(observations) - len(valid)
+    max_consecutive_invalid = 0
+    consecutive_invalid = 0
+    for sample in side_samples[tracked_side]:
+        if sample is None:
+            consecutive_invalid += 1
+            max_consecutive_invalid = max(
+                max_consecutive_invalid, consecutive_invalid
+            )
+        else:
+            consecutive_invalid = 0
+
+    if len(valid) < 12:
+        return {
+            "detected": False,
+            "attempt_status": "invalid",
+            "reason": "Keep at least one ankle or foot visible long enough to track the jump.",
+            "tracked_leg": tracked_side,
+        }
+    if valid_ratio < 0.70 or max_consecutive_invalid > 3:
+        return {
+            "detected": False,
+            "attempt_status": "invalid",
+            "reason": (
+                "A single leg was not tracked reliably through the jump. Keep one "
+                "ankle or foot in view; brief detection loss is okay."
+            ),
+            "valid_frame_ratio": round(valid_ratio, 3),
+            "missing_foot_frames": missing_foot_frames,
+            "tracked_leg": tracked_side,
+        }
+
     baseline_count = min(max(6, round(len(valid) * 0.2)), 15)
     baseline_frames = valid[:baseline_count]
-    baseline_positions = [
-        statistics.median(entry[position] for entry in baseline_frames)
-        for position in range(2, 6)
-    ]
-    baseline_y = statistics.median(baseline_positions)
-    baseline_spread = max(
-        max(entry[position] for entry in baseline_frames)
-        - min(entry[position] for entry in baseline_frames)
-        for position in range(2, 6)
+    baseline_y = statistics.median(sample[2] for sample in baseline_frames)
+    baseline_spread = max(sample[2] for sample in baseline_frames) - min(
+        sample[2] for sample in baseline_frames
     )
     if baseline_spread > 0.025:
         return {
             "detected": False,
             "attempt_status": "invalid",
-            "reason": "Stand still with both feet visible before jumping so a stable baseline can be established.",
+            "reason": "Stand still with one ankle or foot visible before jumping so a stable baseline can be established.",
+            "tracked_leg": tracked_side,
         }
 
     jump_threshold = max(0.035, baseline_spread * 3.0)
     takeoff_pos = None
     for pos in range(baseline_count, len(valid) - 1):
         if (
-            all(
-                valid[pos][position]
-                <= baseline_positions[position - 2] - jump_threshold
-                and valid[pos + 1][position]
-                <= baseline_positions[position - 2] - jump_threshold
-                for position in range(2, 6)
-            )
+            valid[pos][2] <= baseline_y - jump_threshold
+            and valid[pos + 1][2] <= baseline_y - jump_threshold
+            and valid[pos + 1][1] - valid[pos][1] <= 300
         ):
             takeoff_pos = pos
             break
@@ -251,18 +249,19 @@ def analyze_vertical_jump_sequence(
         return {
             "detected": False,
             "attempt_status": "incomplete",
-            "reason": "No two-foot takeoff was detected. Keep both feet visible and perform one vertical jump.",
+            "reason": "No takeoff was detected. Stand still, keep one leg in view, and perform one vertical jump.",
+            "tracked_leg": tracked_side,
         }
 
     landing_pos = None
     for pos in range(takeoff_pos + 2, len(valid) - 2):
-        if all(
-            all(
-                abs(valid[next_pos][position] - baseline_positions[position - 2])
-                <= 0.025
-                for position in range(2, 6)
+        landing_frames = valid[pos : pos + 3]
+        if (
+            all(abs(sample[2] - baseline_y) <= 0.025 for sample in landing_frames)
+            and all(
+                later[1] - earlier[1] <= 300
+                for earlier, later in zip(landing_frames, landing_frames[1:])
             )
-            for next_pos in range(pos, pos + 3)
         ):
             landing_pos = pos
             break
@@ -270,7 +269,8 @@ def analyze_vertical_jump_sequence(
         return {
             "detected": False,
             "attempt_status": "incomplete",
-            "reason": "Takeoff was detected, but a stable two-foot landing was not captured.",
+            "reason": "Takeoff was detected, but a stable landing was not captured. Keep one leg in view until you land.",
+            "tracked_leg": tracked_side,
         }
 
     takeoff_ms = valid[takeoff_pos][1]
@@ -282,18 +282,16 @@ def analyze_vertical_jump_sequence(
             "attempt_status": "invalid",
             "reason": "Detected flight time is outside the reliable 0.15–2.0 second range.",
             "flight_time_seconds": round(flight_seconds, 3),
+            "tracked_leg": tracked_side,
         }
 
     airborne = valid[takeoff_pos : landing_pos + 1]
-    if not any(
-        entry[position] <= baseline_positions[position - 2] - jump_threshold
-        for entry in airborne
-        for position in range(2, 6)
-    ):
+    if not any(sample[2] <= baseline_y - jump_threshold for sample in airborne):
         return {
             "detected": False,
             "attempt_status": "invalid",
             "reason": "A clear airborne phase was not detected.",
+            "tracked_leg": tracked_side,
         }
 
     baseline_original_index = baseline_frames[-1][0]
@@ -314,35 +312,35 @@ def analyze_vertical_jump_sequence(
         return calculate_angle_2d(hip, knee, ankle)
 
     posture_deltas: dict[str, float] = {}
-    for side in ("left", "right"):
-        start_angle = knee_angle(baseline_landmarks, side)
-        end_angle = knee_angle(landing_landmarks, side)
-        takeoff_angle = knee_angle(takeoff_landmarks, side)
-        if start_angle is None or end_angle is None or takeoff_angle is None:
-            return {
-                "detected": False,
-                "attempt_status": "invalid",
-                "reason": "Hip, knee, or ankle visibility was insufficient to validate takeoff and landing posture.",
-            }
-        posture_deltas[f"{side}_landing_knee_angle_delta_deg"] = round(
-            abs(start_angle - end_angle), 1
-        )
-        if abs(start_angle - end_angle) > 40.0:
-            return {
-                "detected": False,
-                "attempt_status": "invalid",
-                "reason": "Takeoff and landing knee posture differed too much for the flight-time height assumption.",
-                "posture_deltas": posture_deltas,
-            }
+    start_angle = knee_angle(baseline_landmarks, tracked_side)
+    end_angle = knee_angle(landing_landmarks, tracked_side)
+    takeoff_angle = knee_angle(takeoff_landmarks, tracked_side)
+    if start_angle is None or end_angle is None or takeoff_angle is None:
+        return {
+            "detected": False,
+            "attempt_status": "invalid",
+            "reason": (
+                f"Keep the tracked {tracked_side} hip, knee, and ankle visible "
+                "at standing, takeoff, and landing."
+            ),
+            "tracked_leg": tracked_side,
+        }
+    posture_deltas[f"{tracked_side}_landing_knee_angle_delta_deg"] = round(
+        abs(start_angle - end_angle), 1
+    )
+    if abs(start_angle - end_angle) > 40.0:
+        return {
+            "detected": False,
+            "attempt_status": "invalid",
+            "reason": "Takeoff and landing knee posture differed too much for the flight-time height assumption.",
+            "posture_deltas": posture_deltas,
+            "tracked_leg": tracked_side,
+        }
 
-    peak_y = min(entry[position] for entry in airborne for position in range(2, 6))
+    peak_y = min(sample[2] for sample in airborne)
     height_cm = round((9.81 * flight_seconds**2 / 8.0) * 100.0, 1)
-    takeoff_knees = [
-        a for s in ("left", "right") if (a := knee_angle(takeoff_landmarks, s)) is not None
-    ]
-    landing_knees = [
-        a for s in ("left", "right") if (a := knee_angle(landing_landmarks, s)) is not None
-    ]
+    takeoff_knees = [takeoff_angle]
+    landing_knees = [end_angle]
     takeoff_angles = calculate_joint_angles(takeoff_landmarks, min_visibility=0.55)
     landing_angles = calculate_joint_angles(landing_landmarks, min_visibility=0.55)
     posture_notes: list[str] = []
@@ -361,21 +359,18 @@ def analyze_vertical_jump_sequence(
         posture_deltas["avg_takeoff_knee_deg"] = round(
             sum(takeoff_knees) / len(takeoff_knees), 1
         )
-    if "left_knee_deg" in landing_angles and "right_knee_deg" in landing_angles:
-        asym = abs(landing_angles["left_knee_deg"] - landing_angles["right_knee_deg"])
-        posture_deltas["landing_knee_asymmetry_deg"] = round(asym, 1)
-        if asym > 18.0:
-            posture_notes.append(
-                f"Balance landing evenly on both legs (knee asymmetry {asym:.0f}°)."
-            )
+    posture_notes.insert(0, f"Jump tracked using the {tracked_side} leg.")
 
     return {
         "detected": True,
         "attempt_status": "completed",
-        "validation_status": "validated_two_foot_takeoff_landing_and_posture",
+        "validation_status": "validated_single_leg_takeoff_landing_and_posture",
         "measurement_method": "mediapipe_pose_video_flight_time",
         "flight_time_seconds": round(flight_seconds, 3),
         "jump_height_cm": height_cm,
+        "tracked_leg": tracked_side,
+        "valid_frame_ratio": round(valid_ratio, 3),
+        "missing_foot_frames": missing_foot_frames,
         "baseline_foot_y_normalized": round(baseline_y, 4),
         "peak_foot_y_normalized": round(peak_y, 4),
         "takeoff_timestamp_ms": round(takeoff_ms, 1),
@@ -383,9 +378,7 @@ def analyze_vertical_jump_sequence(
         "takeoff_trunk_lean_deg": takeoff_angles.get("trunk_lean_deg"),
         "landing_trunk_lean_deg": landing_angles.get("trunk_lean_deg"),
         "posture_deltas": posture_deltas,
-        "posture_feedback": posture_notes or [
-            "Balanced two-foot takeoff and landing posture detected."
-        ],
+        "posture_feedback": posture_notes,
         "formula": "height_cm = (9.81 * flight_time_seconds^2 / 8) * 100",
         "note": "Flight-time estimate assumes comparable takeoff and landing body posture.",
     }

@@ -103,11 +103,6 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
   bool _spokenIntro = false;
   static const int _autoStartFailGraceFrames = 3;
 
-  // Recording foot-visibility quality counters (for Vertical Jump)
-  int _recordedValidFootFrames = 0;
-  int _recordedConsecutiveMissingFeet = 0;
-  bool _recordingFeetLostWarning = false;
-
   // Live on-device MediaPipe BlazePose + optional FastAPI sync state
   final bool _liveTrackingEnabled = true;
   bool _isStreamingFrames = false;
@@ -623,20 +618,6 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         'frame_quality': frameQuality,
       });
       _recordedFramesCount = _recordedObservations.length;
-      if (widget.spec.id == 'vertical_jump') {
-        final feetVisibleNow = _areBothFeetVisible(parsedLandmarks, minVis: 0.50);
-        if (feetVisibleNow) {
-          _recordedValidFootFrames++;
-          _recordedConsecutiveMissingFeet = 0;
-          _recordingFeetLostWarning = false;
-        } else {
-          _recordedConsecutiveMissingFeet++;
-          if (_recordedConsecutiveMissingFeet >= 4 && !_recordingFeetLostWarning) {
-            _recordingFeetLostWarning = true;
-            _speakCue('Keep both feet inside the frame.', force: true);
-          }
-        }
-      }
     }
 
     // Smooth landmark coordinates via EMA to eliminate skeleton jitter.
@@ -977,28 +958,6 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     _lastSpokenText = clean;
     _lastSpokenAt = now;
     unawaited(_service.speakGuidance(clean, flush: true));
-  }
-
-  bool _areBothFeetVisible(
-    Map<String, Map<String, double>> landmarks, {
-    double minVis = 0.50,
-  }) {
-    for (final key in const [
-      'left_ankle',
-      'right_ankle',
-      'left_foot_index',
-      'right_foot_index',
-    ]) {
-      final lm = landmarks[key];
-      if (lm == null) return false;
-      final vis = lm['visibility'] ?? 0.0;
-      final x = lm['x'] ?? -1.0;
-      final y = lm['y'] ?? -1.0;
-      if (vis < minVis || x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0) {
-        return false;
-      }
-    }
-    return true;
   }
 
   /// Utterance-synchronized 3 -> 2 -> 1 -> Go! countdown.
@@ -1534,27 +1493,23 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     _countdownRunId++;
     _autoStartRunning = false;
     _autoStartCountdownSeconds = null;
-    _recordedValidFootFrames = 0;
-    _recordedConsecutiveMissingFeet = 0;
-    _recordingFeetLostWarning = false;
     final controller = _cameraController;
     final usePoseSequence =
         _service.supportsOnDevicePose &&
-        const {'vertical_jump', 'y_balance'}
-            .contains(widget.spec.id) &&
+        const {'y_balance'}.contains(widget.spec.id) &&
         !(_manualOverrideEnabled && !_positioningPassed) &&
         controller != null &&
         controller.value.isInitialized;
 
-    final useOpenCvVideo =
-        widget.spec.id == 'ruler_drop' &&
-        !(_manualOverrideEnabled && !_positioningPassed) &&
+    final useVideoRecording =
+        ((widget.spec.id == 'ruler_drop' &&
+                !(_manualOverrideEnabled && !_positioningPassed)) ||
+            (widget.spec.id == 'vertical_jump' && !usePoseSequence)) &&
         controller != null &&
         controller.value.isInitialized &&
         !kIsWeb;
 
     if (widget.spec.id == 'vertical_jump' &&
-        !(_manualOverrideEnabled && !_positioningPassed) &&
         (controller == null || !controller.value.isInitialized)) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -1577,14 +1532,29 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       if (!controller.value.isStreamingImages) {
         await _startImageStreamIfPossible(controller);
       }
-    } else if (useOpenCvVideo) {
+    } else if (useVideoRecording) {
       try {
         await _safeStopStream(controller);
         _captureInterrupted = false;
         await controller.startVideoRecording();
         _videoRecordingMode = true;
+        _isRecordingPoseSequence = false;
       } catch (error) {
         _videoRecordingMode = false;
+        if (widget.spec.id == 'vertical_jump') {
+          debugPrint('Vertical Jump video recording could not start: $error');
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text(
+                  'Camera recording could not start. Please retry the assessment.',
+                ),
+              ),
+            );
+          }
+          await _startImageStreamIfPossible(controller);
+          return;
+        }
         debugPrint('Ruler drop video start skipped: $error');
       }
     } else {
@@ -1653,11 +1623,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     final controller = _cameraController;
     final isRecordingVideo =
         controller != null && controller.value.isRecordingVideo;
-    final isPoseSeqJump =
-        widget.spec.id == 'vertical_jump' && _isRecordingPoseSequence;
     final isAiVerticalJump =
-        widget.spec.id == 'vertical_jump' &&
-        (isRecordingVideo || isPoseSeqJump);
+        widget.spec.id == 'vertical_jump' && isRecordingVideo;
     final isAiRulerDrop = widget.spec.id == 'ruler_drop' && isRecordingVideo;
     if (widget.spec.id != 'wall_toss' &&
         !isAiVerticalJump &&
@@ -1686,93 +1653,65 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
 
       switch (widget.spec.id) {
         case 'vertical_jump':
-          if (isAiVerticalJump) {
-            final Map<String, dynamic> apiRes;
-            if (isPoseSeqJump) {
-              _isRecordingPoseSequence = false;
-              _poseSequenceClock.stop();
-              final captured = List<Map<String, dynamic>>.from(
-                _recordedObservations,
-              );
-              final validFootCount = _recordedValidFootFrames;
-              _recordedObservations.clear();
-
-              // Validate locally before submitting invalid sequences to backend.
-              if (captured.length < 12) {
-                throw const FormatException(
-                  'The recording was too short. Stand still briefly, perform one jump, and land before finishing.',
-                );
-              }
-              final footRatio = validFootCount / captured.length;
-              if (footRatio < 0.78) {
-                throw const FormatException(
-                  'Your ankles and feet moved out of view during the jump. Step slightly back so both feet stay visible from takeoff to landing.',
-                );
-              }
-
-              apiRes = await _service.analyzePoseSequenceRemote(
-                testId: 'vertical_jump',
-                observations: captured,
-              );
-            } else {
-              final recording = await controller!.stopVideoRecording();
-              final bytes = await recording.readAsBytes();
-              apiRes = await _service.analyzeVerticalJumpVideo(
-                videoBytes: bytes,
-                fileName: recording.name,
-                contentType: recording.mimeType ?? 'video/mp4',
-              );
-            }
-            final rawValue = apiRes['result_value'];
-            if (rawValue is! num || apiRes['ai_assessment'] != true) {
-              throw const FormatException(
-                'The backend did not validate an AI-generated vertical-jump result.',
-              );
-            }
-            resultValue = rawValue.toDouble();
-            unit = (apiRes['unit'] as String?) ?? 'cm';
-            calibrated = apiRes['calibrated'] == true;
-            source = isPoseSeqJump
-                ? 'On-Device BlazePose + FastAPI'
-                : 'AI Pose Video Assessment';
-            aiAssessment = true;
-            measurementMethod = 'mediapipe_pose_flight_time';
-            final details = apiRes['details'];
-            validationStatus =
-                (details is Map
-                    ? details['validation_status'] as String?
-                    : null) ??
-                'AI movement sequence validated';
-            metrics = details is Map
-                ? Map<String, dynamic>.from(details)
-                : <String, dynamic>{};
-            metrics.addAll({
-              'detector': apiRes['detector'],
-              'frame_count': apiRes['frame_count'],
-              'duration_seconds': apiRes['duration_seconds'],
-              'ai_assessment': true,
-            });
-            feedback = ((apiRes['feedback'] as Iterable?) ?? const [])
-                .map((e) => e.toString())
-                .toList();
-          } else {
-            final standingReach = double.parse(_inputA.text.trim());
-            final peakReach = double.parse(_inputB.text.trim());
-            if (peakReach <= standingReach) {
-              throw const FormatException(
-                'Peak jump reach must be greater than standing reach.',
-              );
-            }
-            resultValue = peakReach - standingReach;
-            source = 'Supervised Manual Assessment (Fallback)';
-            validationStatus = 'supervised_manual_measurement';
-            measurementMethod = 'manual_supervised_reach_difference';
-            metrics = {
-              'standing_reach_cm': standingReach,
-              'peak_jump_reach_cm': peakReach,
-              'ai_assessment': false,
-            };
+          if (!isAiVerticalJump) {
+            throw const FormatException(
+              'The jump video could not be recorded. Retry the assessment before calculating a result.',
+            );
           }
+          final recording = await controller.stopVideoRecording();
+          _videoRecordingMode = false;
+          final bytes = await recording.readAsBytes();
+          final apiRes = await _service.analyzeVerticalJumpVideo(
+            videoBytes: bytes,
+            fileName: recording.name,
+            contentType: recording.mimeType ?? 'video/mp4',
+          );
+          final rawHeight = apiRes['jump_height_cm'];
+          final rawResult = apiRes['result_value'];
+          final rawDetails = apiRes['details'];
+          final details = rawDetails is Map
+              ? Map<String, dynamic>.from(rawDetails)
+              : null;
+          final rawFlightTime =
+              apiRes['flight_time_seconds'] ?? details?['flight_time_seconds'];
+          if (rawHeight is! num ||
+              rawResult is! num ||
+              !rawHeight.isFinite ||
+              rawHeight <= 0 ||
+              rawResult != rawHeight ||
+              apiRes['ai_assessment'] != true ||
+              apiRes['unit'] != 'cm' ||
+              apiRes['assessment_status'] != 'completed' ||
+              details == null ||
+              details['detected'] != true ||
+              rawFlightTime is! num ||
+              !rawFlightTime.isFinite ||
+              rawFlightTime <= 0) {
+            throw const FormatException(
+              'The backend did not return a successfully detected jump with a valid flight time.',
+            );
+          }
+          resultValue = rawHeight.toDouble();
+          unit = 'cm';
+          calibrated = apiRes['calibrated'] == true;
+          source = 'AI Pose Video Assessment';
+          aiAssessment = true;
+          measurementMethod = 'mediapipe_pose_flight_time';
+          validationStatus =
+              details['validation_status'] as String? ??
+              'AI movement sequence validated';
+          metrics = details;
+          metrics.addAll({
+            'flight_time_seconds': rawFlightTime,
+            'assessment_status': apiRes['assessment_status'],
+            'detector': apiRes['detector'],
+            'frame_count': apiRes['frame_count'],
+            'duration_seconds': apiRes['duration_seconds'],
+            'ai_assessment': true,
+          });
+          feedback = ((apiRes['feedback'] as Iterable?) ?? const [])
+              .map((e) => e.toString())
+              .toList();
 
         case 'one_rm':
           final weight = double.parse(_inputA.text.trim());
@@ -2108,13 +2047,17 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             : 'Unable to Analyze Attempt',
         message: cleanMsg,
       );
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
+      if (widget.spec.id == 'vertical_jump') {
+        debugPrint('Vertical Jump analysis failed: $error');
+      }
       _resetAfterFailedAttempt();
       await _showRetryAssessmentDialog(
         title: 'Unable to Analyze Attempt',
-        message:
-            'Something interrupted the analysis. Please keep both feet visible and retry.',
+        message: widget.spec.id == 'vertical_jump'
+            ? 'Something interrupted the analysis. Keep one full leg in view and retry.'
+            : 'Something interrupted the analysis. Please keep both feet visible and retry.',
       );
     }
   }
@@ -2126,9 +2069,6 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       _poseSequenceClock.stop();
       _recordedObservations.clear();
       _recordedFramesCount = 0;
-      _recordedValidFootFrames = 0;
-      _recordedConsecutiveMissingFeet = 0;
-      _recordingFeetLostWarning = false;
       if (widget.spec.id == 'vertical_jump') {
         _assessmentStarted = false;
         _autoStartPausedByUser = false;
@@ -2186,7 +2126,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             ),
             const SizedBox(height: 12),
             const Text(
-              'Tips:\n• Step slightly back so head and both feet stay in view.\n• Ensure bright, even lighting and a steady phone.\n• Stand still briefly, jump once, and land cleanly.',
+              'Tips:\n• Keep your head and at least one full leg in view.\n• Ensure bright, even lighting and a steady phone.\n• Stand still briefly, jump once, and land cleanly.',
               style: TextStyle(
                 color: AppColors.hintWhite,
                 fontSize: 12,
@@ -3119,7 +3059,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             ),
             SizedBox(height: 10),
             Text(
-              'Stand still for the baseline, perform one vertical jump, then land and stand still. The recorded video is analyzed for both feet, takeoff, flight, landing, frame timestamps, and posture. No reach or jump measurements are entered.',
+              'Stand still for the baseline, perform one vertical jump, then land and stand still. The recorded pose data or video is analyzed for a consistently visible leg, takeoff, flight, landing, frame timestamps, and posture. No reach or jump measurements are entered.',
               style: TextStyle(
                 color: AppColors.mutedWhite,
                 fontSize: 13,
@@ -3128,7 +3068,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             ),
             SizedBox(height: 8),
             Text(
-              'If either foot is obscured, the pose model is unavailable, or the movement is incomplete, no AI result will be generated.',
+              'If neither leg can be tracked, the pose model is unavailable, or the movement is incomplete, no AI result will be generated.',
               style: TextStyle(
                 color: AppColors.mutedWhite,
                 fontSize: 12.5,

@@ -75,6 +75,68 @@ class TestFitnessCatalogAndAlgorithms(unittest.TestCase):
         self.assertIsInstance(result["landmarks"], dict)
         self.assertIn("message", result)
 
+    def test_tasks_video_landmarker_processes_frames_with_monotonic_timestamps(self):
+        fps = 8.0
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video_path = Path(temp_dir) / "pose_video.mp4"
+            writer = vision_service.cv2.VideoWriter(
+                str(video_path),
+                vision_service.cv2.VideoWriter_fourcc(*"mp4v"),
+                fps,
+                (320, 240),
+            )
+            if not writer.isOpened():
+                self.skipTest("OpenCV MP4 video encoding is unavailable.")
+            for frame_index in range(8):
+                frame = np.full(
+                    (240, 320, 3),
+                    frame_index * 10,
+                    dtype=np.uint8,
+                )
+                writer.write(frame)
+            writer.release()
+
+            video_bytes = video_path.read_bytes()
+            video_capture = vision_service.cv2.VideoCapture
+
+            class RepeatedTimestampCapture:
+                def __init__(self, path):
+                    self._capture = video_capture(path)
+
+                def isOpened(self):
+                    return self._capture.isOpened()
+
+                def get(self, property_id):
+                    if property_id == vision_service.cv2.CAP_PROP_POS_MSEC:
+                        return 100.0
+                    return self._capture.get(property_id)
+
+                def read(self):
+                    return self._capture.read()
+
+                def release(self):
+                    self._capture.release()
+
+            with patch.object(
+                vision_service.cv2,
+                "VideoCapture",
+                RepeatedTimestampCapture,
+            ):
+                result = vision_service.analyze_pose_video(video_bytes)
+
+        self.assertEqual(result["detector"], "mediapipe_pose_tasks_video")
+        self.assertEqual(result["frame_count"], 8)
+        timestamps = [
+            observation["timestamp_ms"]
+            for observation in result["observations"]
+        ]
+        self.assertTrue(
+            all(
+                later > earlier
+                for earlier, later in zip(timestamps, timestamps[1:])
+            )
+        )
+
     def test_positioning_endpoint_runs_tasks_inference_on_uploaded_frame(self):
         frame = np.zeros((240, 320, 3), dtype=np.uint8)
         success, encoded = vision_service.cv2.imencode(".jpg", frame)
@@ -357,7 +419,7 @@ class TestFitnessCatalogAndAlgorithms(unittest.TestCase):
         self.assertEqual(result["jump_height_cm"], 15.0)
         self.assertEqual(
             result["validation_status"],
-            "validated_two_foot_takeoff_landing_and_posture",
+            "validated_single_leg_takeoff_landing_and_posture",
         )
 
     def test_vertical_jump_sequence_tolerates_single_blur_frame(self):
@@ -369,16 +431,64 @@ class TestFitnessCatalogAndAlgorithms(unittest.TestCase):
         self.assertTrue(result["detected"])
         self.assertEqual(result["attempt_status"], "completed")
 
-    def test_vertical_jump_sequence_rejects_missing_foot_landmarks(self):
+    def test_vertical_jump_sequence_uses_one_visible_leg_when_other_is_occluded(self):
         observations = self._jump_observations()
-        for idx in (7, 8, 9, 10):
-            observations[idx]["landmarks"]["left_foot_index"]["visibility"] = 0.2
+        for observation in observations:
+            for name in (
+                "right_hip",
+                "right_knee",
+                "right_ankle",
+                "right_foot_index",
+            ):
+                del observation["landmarks"][name]
+
+        result = analyze_vertical_jump_sequence(observations)
+
+        self.assertTrue(result["detected"])
+        self.assertEqual(result["tracked_leg"], "left")
+        self.assertAlmostEqual(result["flight_time_seconds"], 0.35, places=3)
+
+    def test_vertical_jump_sequence_tolerates_temporary_landmark_loss(self):
+        observations = self._jump_observations()
+        for index in (8, 9):
+            for name in (
+                "left_ankle",
+                "left_foot_index",
+                "right_ankle",
+                "right_foot_index",
+            ):
+                del observations[index]["landmarks"][name]
+
+        result = analyze_vertical_jump_sequence(observations)
+
+        self.assertTrue(result["detected"])
+        self.assertEqual(result["missing_foot_frames"], 2)
+
+    def test_vertical_jump_sequence_rejects_recording_without_jump(self):
+        observations = self._jump_observations()
+        for observation in observations:
+            for side in ("left", "right"):
+                observation["landmarks"][f"{side}_ankle"]["y"] = 0.88
+                observation["landmarks"][f"{side}_foot_index"]["y"] = 0.90
 
         result = analyze_vertical_jump_sequence(observations)
 
         self.assertFalse(result["detected"])
-        self.assertEqual(result["attempt_status"], "invalid")
-        self.assertIn("ankles and feet", result["reason"])
+        self.assertEqual(result["attempt_status"], "incomplete")
+        self.assertIn("No takeoff", result["reason"])
+
+    def test_vertical_jump_sequence_rejects_missing_landing(self):
+        observations = self._jump_observations()
+        for index in range(10, len(observations)):
+            for side in ("left", "right"):
+                observations[index]["landmarks"][f"{side}_ankle"]["y"] = 0.70
+                observations[index]["landmarks"][f"{side}_foot_index"]["y"] = 0.72
+
+        result = analyze_vertical_jump_sequence(observations)
+
+        self.assertFalse(result["detected"])
+        self.assertEqual(result["attempt_status"], "incomplete")
+        self.assertIn("landing was not captured", result["reason"])
 
     def test_vertical_jump_sequence_rejects_timestamp_gap(self):
         observations = self._jump_observations()
@@ -423,6 +533,9 @@ class TestFitnessCatalogAndAlgorithms(unittest.TestCase):
         data = response.json()["data"]
         self.assertTrue(data["ai_assessment"])
         self.assertEqual(data["result_value"], 15.0)
+        self.assertEqual(data["jump_height_cm"], 15.0)
+        self.assertAlmostEqual(data["flight_time_seconds"], 0.35, places=3)
+        self.assertEqual(data["assessment_status"], "completed")
         self.assertEqual(data["unit"], "cm")
 
     def test_vertical_jump_video_endpoint_never_scores_when_pose_is_unavailable(self):

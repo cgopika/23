@@ -42,7 +42,7 @@ class ApiService {
   static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
   static const String _physicalAndroidBaseUrl = String.fromEnvironment(
     'PHYSICAL_ANDROID_API_URL',
-    defaultValue: 'http://192.168.1.17:8000',
+    defaultValue: 'http://172.20.10.3:8000',
   );
   static const bool _isAndroidEmulator = bool.fromEnvironment(
     'ANDROID_EMULATOR',
@@ -350,7 +350,10 @@ class ApiService {
         await _client.send(request).timeout(effectiveTimeout),
       ).timeout(effectiveTimeout);
     } on TimeoutException {
-      throw ApiException(message: _connectionFailureMessage(timedOut: true));
+      throw ApiException(
+        message: _connectionFailureMessage(timedOut: true),
+        kind: ApiFailureKind.timeout,
+      );
     } on SocketException catch (error) {
       throw _networkException(
         '${error.message} ${error.osError?.message ?? ''}',
@@ -370,6 +373,7 @@ class ApiService {
         throw ApiException(
           statusCode: response.statusCode,
           message: 'Received an unexpected response from the server.',
+          kind: ApiFailureKind.invalidResponse,
         );
       }
     }
@@ -377,13 +381,24 @@ class ApiService {
       return decoded;
     }
 
+    final serverMessage = decoded['message'] is String
+        ? (decoded['message'] as String).trim()
+        : null;
     final detail = decoded['detail'];
-    final message = detail is String
-        ? detail
+    final detailMessage = detail is String
+        ? detail.trim()
         : detail is Map
-        ? (detail['message'] as String?) ?? 'Video analysis failed.'
-        : 'Video analysis failed (HTTP ${response.statusCode}).';
-    throw ApiException(statusCode: response.statusCode, message: message);
+        ? (detail['message'] as String?)?.trim()
+        : null;
+    throw ApiException(
+      statusCode: response.statusCode,
+      message: serverMessage?.isNotEmpty == true
+          ? serverMessage!
+          : detailMessage?.isNotEmpty == true
+          ? detailMessage!
+          : 'Video analysis failed (HTTP ${response.statusCode}).',
+      kind: ApiFailureKind.http,
+    );
   }
 
   String _defaultErrorMessage(int statusCode) {
