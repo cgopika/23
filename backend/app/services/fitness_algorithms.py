@@ -145,13 +145,6 @@ def analyze_vertical_jump_sequence(
             "attempt_status": "invalid",
             "reason": "Video frame timestamps are missing or out of order.",
         }
-    if any(later - earlier > 350 for earlier, later in zip(timestamps, timestamps[1:])):
-        return {
-            "detected": False,
-            "attempt_status": "invalid",
-            "reason": "Too many frames were lost during the jump (gap over 350 ms). Repeat with a steady camera.",
-        }
-
     foot_landmarks = ("ankle", "heel", "foot_index")
     side_samples: dict[str, list[Optional[tuple[int, float, float, int]]]] = {}
     side_scores: dict[str, tuple[int, int]] = {}
@@ -179,28 +172,16 @@ def analyze_vertical_jump_sequence(
                 (index, timestamps[index], statistics.median(ys), len(ys))
             )
         side_samples[side] = samples
+        initial_samples = samples[: min(15, len(samples))]
         side_scores[side] = (
-            sum(sample is not None for sample in samples),
-            supporting_landmarks,
+            sum(sample is not None for sample in initial_samples),
+            sum(sample[3] for sample in initial_samples if sample is not None),
         )
 
     tracked_side = max(("left", "right"), key=lambda side: side_scores[side])
     valid = [
         sample for sample in side_samples[tracked_side] if sample is not None
     ]
-    valid_ratio = len(valid) / len(observations)
-    missing_foot_frames = len(observations) - len(valid)
-    max_consecutive_invalid = 0
-    consecutive_invalid = 0
-    for sample in side_samples[tracked_side]:
-        if sample is None:
-            consecutive_invalid += 1
-            max_consecutive_invalid = max(
-                max_consecutive_invalid, consecutive_invalid
-            )
-        else:
-            consecutive_invalid = 0
-
     if len(valid) < 12:
         return {
             "detected": False,
@@ -208,20 +189,8 @@ def analyze_vertical_jump_sequence(
             "reason": "Keep at least one ankle or foot visible long enough to track the jump.",
             "tracked_leg": tracked_side,
         }
-    if valid_ratio < 0.70 or max_consecutive_invalid > 3:
-        return {
-            "detected": False,
-            "attempt_status": "invalid",
-            "reason": (
-                "A single leg was not tracked reliably through the jump. Keep one "
-                "ankle or foot in view; brief detection loss is okay."
-            ),
-            "valid_frame_ratio": round(valid_ratio, 3),
-            "missing_foot_frames": missing_foot_frames,
-            "tracked_leg": tracked_side,
-        }
 
-    baseline_count = min(max(6, round(len(valid) * 0.2)), 15)
+    baseline_count = min(max(6, round(min(len(valid), 75) * 0.2)), 15)
     baseline_frames = valid[:baseline_count]
     baseline_y = statistics.median(sample[2] for sample in baseline_frames)
     baseline_spread = max(sample[2] for sample in baseline_frames) - min(
@@ -273,6 +242,48 @@ def analyze_vertical_jump_sequence(
             "tracked_leg": tracked_side,
         }
 
+    landing_original_index = valid[landing_pos][0]
+    prefix_observations = observations[: landing_original_index + 1]
+    prefix_valid = valid[: landing_pos + 1]
+    valid_ratio = len(prefix_valid) / len(prefix_observations)
+    missing_foot_frames = len(prefix_observations) - len(prefix_valid)
+    max_consecutive_invalid = 0
+    consecutive_invalid = 0
+    for sample in side_samples[tracked_side][: landing_original_index + 1]:
+        if sample is None:
+            consecutive_invalid += 1
+            max_consecutive_invalid = max(
+                max_consecutive_invalid, consecutive_invalid
+            )
+        else:
+            consecutive_invalid = 0
+
+    if valid_ratio < 0.70 or max_consecutive_invalid > 3:
+        return {
+            "detected": False,
+            "attempt_status": "invalid",
+            "reason": (
+                "A single leg was not tracked reliably through landing. Keep one "
+                "ankle or foot in view; brief detection loss is okay."
+            ),
+            "valid_frame_ratio": round(valid_ratio, 3),
+            "missing_foot_frames": missing_foot_frames,
+            "tracked_leg": tracked_side,
+        }
+    if any(
+        later - earlier > 350
+        for earlier, later in zip(
+            timestamps[: landing_original_index + 1],
+            timestamps[1 : landing_original_index + 1],
+        )
+    ):
+        return {
+            "detected": False,
+            "attempt_status": "invalid",
+            "reason": "Too many frames were lost during the jump (gap over 350 ms). Repeat with a steady camera.",
+            "tracked_leg": tracked_side,
+        }
+
     takeoff_ms = valid[takeoff_pos][1]
     landing_ms = valid[landing_pos][1]
     flight_seconds = (landing_ms - takeoff_ms) / 1000.0
@@ -296,7 +307,6 @@ def analyze_vertical_jump_sequence(
 
     baseline_original_index = baseline_frames[-1][0]
     takeoff_original_index = valid[takeoff_pos][0]
-    landing_original_index = valid[landing_pos][0]
     baseline_landmarks = observations[baseline_original_index].get("landmarks", {})
     takeoff_landmarks = observations[takeoff_original_index].get("landmarks", {})
     landing_landmarks = observations[landing_original_index].get("landmarks", {})

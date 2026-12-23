@@ -15,6 +15,7 @@ import '../../theme/app_colors.dart';
 import 'fitness_knowledge_data.dart';
 import 'fitness_result_screen.dart';
 import 'positioning_countdown_overlay.dart';
+import 'vertical_jump_landing_detector.dart';
 
 enum _DetectionPhase { searching, positioning, stabilizing, verified }
 
@@ -116,6 +117,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
   bool _isRecordingPoseSequence = false;
   final Stopwatch _poseSequenceClock = Stopwatch();
   final List<Map<String, dynamic>> _recordedObservations = [];
+  VerticalJumpLandingDetector _verticalJumpLandingDetector =
+      VerticalJumpLandingDetector();
+  bool _autoCompletionTriggered = false;
   int _recordedFramesCount = 0;
 
   // Active assessment state
@@ -146,7 +150,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     if (mounted && _cameraReady && !_spokenIntro && _voiceGuidanceEnabled) {
       _spokenIntro = true;
       Future<void>.delayed(const Duration(milliseconds: 700), () {
-        if (mounted && !_assessmentStarted && _detectionPhase == _DetectionPhase.searching) {
+        if (mounted &&
+            !_assessmentStarted &&
+            _detectionPhase == _DetectionPhase.searching) {
           _speakCue(_cameraPlacementHint(), force: true);
         }
       });
@@ -426,7 +432,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         selected,
         ResolutionPreset.medium,
         enableAudio: false,
-        imageFormatGroup: !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+        imageFormatGroup:
+            !kIsWeb && defaultTargetPlatform == TargetPlatform.android
             ? ImageFormatGroup.yuv420
             : ImageFormatGroup.bgra8888,
       );
@@ -609,15 +616,28 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         ? Map<String, dynamic>.from(rawQuality)
         : <String, dynamic>{'ok': true, 'issues': const <String>[]};
 
+    var shouldAutoCompleteVerticalJump = false;
     if (_isRecordingPoseSequence &&
         _recordedObservations.length < 1800 &&
         _poseSequenceClock.isRunning) {
+      final timestampMs = _poseSequenceClock.elapsedMilliseconds;
       _recordedObservations.add({
-        'timestamp_ms': _poseSequenceClock.elapsedMilliseconds.toDouble(),
+        'timestamp_ms': timestampMs.toDouble(),
         'landmarks': parsedLandmarks,
         'frame_quality': frameQuality,
       });
       _recordedFramesCount = _recordedObservations.length;
+      if (widget.spec.id == 'vertical_jump' && !_autoCompletionTriggered) {
+        shouldAutoCompleteVerticalJump = _verticalJumpLandingDetector.addFrame(
+          parsedLandmarks,
+          timestampMs,
+          frameValid: frameQuality['ok'] != false,
+        );
+        if (shouldAutoCompleteVerticalJump) {
+          _autoCompletionTriggered = true;
+          _poseSequenceClock.stop();
+        }
+      }
     }
 
     // Smooth landmark coordinates via EMA to eliminate skeleton jitter.
@@ -641,7 +661,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     }
 
     if (_detectionPhase == _DetectionPhase.searching) {
-      if (_consecutivePresentFrames >= _framesToConfirmAthlete || isManualCheck) {
+      if (_consecutivePresentFrames >= _framesToConfirmAthlete ||
+          isManualCheck) {
         nextPhase = framePassed
             ? _DetectionPhase.stabilizing
             : _DetectionPhase.positioning;
@@ -751,15 +772,13 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       if (_autoStartCountdownSeconds != null) {
         final lostCompletely = nextPhase == _DetectionPhase.searching;
         final brokeDuringCountdown =
-            lostCompletely || _consecutiveFailFrames >= _autoStartFailGraceFrames;
+            lostCompletely ||
+            _consecutiveFailFrames >= _autoStartFailGraceFrames;
         if (brokeDuringCountdown) {
           final reasonCue = lostCompletely
               ? 'Step back into view so I can see you.'
               : desiredCue;
-          _cancelAutoStartCountdown(
-            pausedByUser: false,
-            reasonCue: reasonCue,
-          );
+          _cancelAutoStartCountdown(pausedByUser: false, reasonCue: reasonCue);
         }
       } else if (!_autoStartPausedByUser &&
           verified &&
@@ -792,6 +811,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
           isManualCheck: isManualCheck,
         ),
       );
+    }
+    if (shouldAutoCompleteVerticalJump && mounted) {
+      unawaited(_submitAndAnalyze());
     }
   }
 
@@ -842,7 +864,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         return 'Place phone 2.5–3.5 m away at waist height so your full body fits.';
       case 'one_rm':
         final ex = widget.exercise?.id;
-        if (ex == 'bench_press' || ex == 'biceps_curl' || ex == 'triceps_pushdown') {
+        if (ex == 'bench_press' ||
+            ex == 'biceps_curl' ||
+            ex == 'triceps_pushdown') {
           return 'Place phone side-on showing your shoulder, elbow, and wrist clearly.';
         }
         return 'Place phone side-on 2–3 m away showing your hips, knees, and ankles.';
@@ -987,11 +1011,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     await Future<void>.delayed(const Duration(milliseconds: 140));
     if (!isActive()) return;
 
-    const steps = <(int, String)>[
-      (3, 'Three'),
-      (2, 'Two'),
-      (1, 'One'),
-    ];
+    const steps = <(int, String)>[(3, 'Three'), (2, 'Two'), (1, 'One')];
 
     for (final (numVal, spokenWord) in steps) {
       if (!isActive()) return;
@@ -1238,37 +1258,35 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       _detectorStatus = 'Positioning check starts in 5 seconds';
     });
 
-    _positioningCountdownTimer = Timer.periodic(
-      const Duration(seconds: 1),
-      (timer) {
-        if (!mounted) {
-          timer.cancel();
-          return;
-        }
+    _positioningCountdownTimer = Timer.periodic(const Duration(seconds: 1), (
+      timer,
+    ) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
 
-        final seconds = _positioningCountdownSeconds;
-        if (seconds == null) {
-          timer.cancel();
-          return;
-        }
-        if (seconds == 1) {
-          timer.cancel();
-          _positioningCountdownTimer = null;
-          setState(() {
-            _positioningCountdownSeconds = null;
-            _detectorStatus = 'Checking Position...';
-          });
-          unawaited(_checkPositioning());
-          return;
-        }
-
+      final seconds = _positioningCountdownSeconds;
+      if (seconds == null) {
+        timer.cancel();
+        return;
+      }
+      if (seconds == 1) {
+        timer.cancel();
+        _positioningCountdownTimer = null;
         setState(() {
-          _positioningCountdownSeconds = seconds - 1;
-          _detectorStatus =
-              'Positioning check starts in ${seconds - 1} seconds';
+          _positioningCountdownSeconds = null;
+          _detectorStatus = 'Checking Position...';
         });
-      },
-    );
+        unawaited(_checkPositioning());
+        return;
+      }
+
+      setState(() {
+        _positioningCountdownSeconds = seconds - 1;
+        _detectorStatus = 'Positioning check starts in ${seconds - 1} seconds';
+      });
+    });
   }
 
   void _cancelPositioningCountdown() {
@@ -1459,7 +1477,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       if (!mounted) return;
       _consecutiveBackendErrors++;
       setState(() {
-        _backendConnected = error.kind == ApiFailureKind.http ||
+        _backendConnected =
+            error.kind == ApiFailureKind.http ||
             error.kind == ApiFailureKind.invalidResponse;
         if (isManualCheck) _checkingFrame = false;
         _positioningPassed = false;
@@ -1496,7 +1515,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     final controller = _cameraController;
     final usePoseSequence =
         _service.supportsOnDevicePose &&
-        const {'y_balance'}.contains(widget.spec.id) &&
+        const {'y_balance', 'vertical_jump'}.contains(widget.spec.id) &&
         !(_manualOverrideEnabled && !_positioningPassed) &&
         controller != null &&
         controller.value.isInitialized;
@@ -1524,6 +1543,10 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     if (usePoseSequence) {
       _recordedObservations.clear();
       _recordedFramesCount = 0;
+      if (widget.spec.id == 'vertical_jump') {
+        _verticalJumpLandingDetector = VerticalJumpLandingDetector();
+        _autoCompletionTriggered = false;
+      }
       _poseSequenceClock
         ..reset()
         ..start();
@@ -1623,8 +1646,13 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
     final controller = _cameraController;
     final isRecordingVideo =
         controller != null && controller.value.isRecordingVideo;
+    final isPoseSequenceVerticalJump =
+        widget.spec.id == 'vertical_jump' &&
+        _isRecordingPoseSequence &&
+        _recordedObservations.isNotEmpty;
     final isAiVerticalJump =
-        widget.spec.id == 'vertical_jump' && isRecordingVideo;
+        widget.spec.id == 'vertical_jump' &&
+        (isRecordingVideo || isPoseSequenceVerticalJump);
     final isAiRulerDrop = widget.spec.id == 'ruler_drop' && isRecordingVideo;
     if (widget.spec.id != 'wall_toss' &&
         !isAiVerticalJump &&
@@ -1655,17 +1683,30 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         case 'vertical_jump':
           if (!isAiVerticalJump) {
             throw const FormatException(
-              'The jump video could not be recorded. Retry the assessment before calculating a result.',
+              'No jump recording is available. Retry the assessment before calculating a result.',
             );
           }
-          final recording = await controller.stopVideoRecording();
-          _videoRecordingMode = false;
-          final bytes = await recording.readAsBytes();
-          final apiRes = await _service.analyzeVerticalJumpVideo(
-            videoBytes: bytes,
-            fileName: recording.name,
-            contentType: recording.mimeType ?? 'video/mp4',
-          );
+          late final Map<String, dynamic> apiRes;
+          if (isPoseSequenceVerticalJump) {
+            _isRecordingPoseSequence = false;
+            _poseSequenceClock.stop();
+            final observations = List<Map<String, dynamic>>.from(
+              _recordedObservations,
+            );
+            apiRes = await _service.analyzePoseSequenceRemote(
+              testId: 'vertical_jump',
+              observations: observations,
+            );
+          } else {
+            final recording = await controller!.stopVideoRecording();
+            _videoRecordingMode = false;
+            final bytes = await recording.readAsBytes();
+            apiRes = await _service.analyzeVerticalJumpVideo(
+              videoBytes: bytes,
+              fileName: recording.name,
+              contentType: recording.mimeType ?? 'video/mp4',
+            );
+          }
           final rawHeight = apiRes['jump_height_cm'];
           final rawResult = apiRes['result_value'];
           final rawDetails = apiRes['details'];
@@ -1694,7 +1735,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
           resultValue = rawHeight.toDouble();
           unit = 'cm';
           calibrated = apiRes['calibrated'] == true;
-          source = 'AI Pose Video Assessment';
+          source = isPoseSequenceVerticalJump
+              ? 'AI Pose Sequence Assessment'
+              : 'AI Pose Video Assessment';
           aiAssessment = true;
           measurementMethod = 'mediapipe_pose_flight_time';
           validationStatus =
@@ -1920,8 +1963,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             });
             resultValue = (apiRes['result_value'] as num).toDouble();
             feedback = [
-              ...((apiRes['feedback'] as Iterable?) ?? const [])
-                  .map((e) => e.toString()),
+              ...((apiRes['feedback'] as Iterable?) ?? const []).map(
+                (e) => e.toString(),
+              ),
               ...postureNotes,
             ];
           } on ApiException catch (error) {
@@ -2070,6 +2114,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       _recordedObservations.clear();
       _recordedFramesCount = 0;
       if (widget.spec.id == 'vertical_jump') {
+        _verticalJumpLandingDetector = VerticalJumpLandingDetector();
+        _autoCompletionTriggered = false;
         _assessmentStarted = false;
         _autoStartPausedByUser = false;
         _consecutivePassFrames = 0;
@@ -2154,7 +2200,11 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
   Widget build(BuildContext context) {
     final canStart =
         _detectionPhase == _DetectionPhase.verified || _manualOverrideEnabled;
-    final progressStep = _assessmentStarted ? 2 : (_detectionPhase == _DetectionPhase.verified ? 1 : (_cameraReady ? 1 : 0));
+    final progressStep = _assessmentStarted
+        ? 2
+        : (_detectionPhase == _DetectionPhase.verified
+              ? 1
+              : (_cameraReady ? 1 : 0));
 
     return Scaffold(
       backgroundColor: AppColors.darkNavy,
@@ -2240,7 +2290,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
                   child: ElevatedButton.icon(
                     onPressed: canStart ? _startAssessment : null,
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: _detectionPhase == _DetectionPhase.verified
+                      backgroundColor:
+                          _detectionPhase == _DetectionPhase.verified
                           ? const Color(0xFF16A34A)
                           : AppColors.electricBlue,
                       disabledBackgroundColor: AppColors.inputBorder.withValues(
@@ -2309,7 +2360,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
                           : widget.spec.id == 'vertical_jump' &&
                                 _isRecordingPoseSequence
                           ? 'Finish & Analyze Jump'
-                          : _videoRecordingMode && widget.spec.id == 'ruler_drop'
+                          : _videoRecordingMode &&
+                                widget.spec.id == 'ruler_drop'
                           ? 'Analyze Ruler Drop Video'
                           : 'Calculate & View Summary',
                       style: const TextStyle(
@@ -2641,9 +2693,9 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
                     assessmentStarted: _assessmentStarted,
                     isRecording:
                         _isRecordingPoseSequence || _videoRecordingMode,
-                    verifyProgress: (_consecutivePassFrames /
-                            _framesToVerifyPosition)
-                        .clamp(0.0, 1.0),
+                    verifyProgress:
+                        (_consecutivePassFrames / _framesToVerifyPosition)
+                            .clamp(0.0, 1.0),
                   ),
                 ),
               ],
@@ -2705,17 +2757,11 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
 
   /// Displays ONE calm, clear, smoothly transitioning instruction card at a time.
   Widget _buildPositioningPanel() {
-    final cueText = _stableCue.isNotEmpty
-        ? _stableCue
-        : _cameraPlacementHint();
+    final cueText = _stableCue.isNotEmpty ? _stableCue : _cameraPlacementHint();
     final (accentColor, iconData, headerLabel) = switch (_assessmentStarted
         ? 'active'
         : _stableCueSeverity) {
-      'ok' => (
-        Colors.greenAccent,
-        Icons.check_circle_rounded,
-        'Ready',
-      ),
+      'ok' => (Colors.greenAccent, Icons.check_circle_rounded, 'Ready'),
       'ready' => (
         AppColors.electricBlueBright,
         Icons.center_focus_strong_rounded,
@@ -2726,11 +2772,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         Icons.error_outline_rounded,
         'Action Needed',
       ),
-      'warning' => (
-        Colors.amberAccent,
-        Icons.tune_rounded,
-        'Adjust Position',
-      ),
+      'warning' => (Colors.amberAccent, Icons.tune_rounded, 'Adjust Position'),
       'active' => (
         AppColors.electricBlueBright,
         Icons.directions_run_rounded,
@@ -2942,11 +2984,15 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
                         ok: _landmarkCount >= 20,
                       ),
                       _StatusPill(
-                        label: _isStreamingFrames ? 'Stream: Live' : 'Stream: Idle',
+                        label: _isStreamingFrames
+                            ? 'Stream: Live'
+                            : 'Stream: Idle',
                         ok: _isStreamingFrames,
                       ),
                       _StatusPill(
-                        label: _fullBodyVisible ? 'Full Body: Yes' : 'Full Body: No',
+                        label: _fullBodyVisible
+                            ? 'Full Body: Yes'
+                            : 'Full Body: No',
                         ok: _fullBodyVisible,
                       ),
                       _StatusPill(
@@ -2966,7 +3012,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
                       ),
                     ],
                   ),
-                  if (_unreliableLandmarks.isNotEmpty && _landmarkCount > 0) ...[
+                  if (_unreliableLandmarks.isNotEmpty &&
+                      _landmarkCount > 0) ...[
                     const SizedBox(height: 6),
                     Text(
                       'Low visibility: ${_unreliableLandmarks.take(5).map((e) => e.replaceAll('_', ' ')).join(', ')}',
@@ -3013,7 +3060,8 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
                     children: [
                       TextButton.icon(
                         onPressed:
-                            _checkingFrame || _positioningCountdownSeconds != null
+                            _checkingFrame ||
+                                _positioningCountdownSeconds != null
                             ? null
                             : _beginPositioningCountdown,
                         icon: const Icon(Icons.timer_outlined, size: 16),
@@ -3177,14 +3225,10 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             const SizedBox(height: 8),
             Text(
               switch (widget.spec.id) {
-                'one_rm' =>
-                  'Enter the weight you lifted and how many clean reps you completed.',
-                'sit_and_reach' =>
-                  'Read the cm mark your fingertips reached (38 cm lines up with your heels).',
-                'ruler_drop' =>
-                  'Enter the cm mark on the ruler where your fingers caught it.',
-                'y_balance' =>
-                  'Enter each reach distance and your leg length in centimetres.',
+                'one_rm' => 'Enter the weight you lifted and how many clean reps you completed.',
+                'sit_and_reach' => 'Read the cm mark your fingertips reached (38 cm lines up with your heels).',
+                'ruler_drop' => 'Enter the cm mark on the ruler where your fingers caught it.',
+                'y_balance' => 'Enter each reach distance and your leg length in centimetres.',
                 _ => 'Enter the measurements you recorded during this test.',
               },
               style: const TextStyle(
@@ -3432,11 +3476,13 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
       final bay = a['y']! - b['y']!;
       final bcx = c['x']! - b['x']!;
       final bcy = c['y']! - b['y']!;
-      final mag = math.sqrt(bax * bax + bay * bay) *
-          math.sqrt(bcx * bcx + bcy * bcy);
+      final mag =
+          math.sqrt(bax * bax + bay * bay) * math.sqrt(bcx * bcx + bcy * bcy);
       if (mag == 0.0) return 0.0;
       final cosT = ((bax * bcx + bay * bcy) / mag).clamp(-1.0, 1.0);
-      return double.parse((math.acos(cosT) * 180.0 / math.pi).toStringAsFixed(1));
+      return double.parse(
+        (math.acos(cosT) * 180.0 / math.pi).toStringAsFixed(1),
+      );
     }
 
     if (landmarks.isEmpty) {
@@ -3501,7 +3547,13 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         angles['${side}_ankle_deg'] = angle2d(k, a, f);
       }
     }
-    for (final j in const ['elbow_deg', 'shoulder_deg', 'hip_deg', 'knee_deg', 'ankle_deg']) {
+    for (final j in const [
+      'elbow_deg',
+      'shoulder_deg',
+      'hip_deg',
+      'knee_deg',
+      'ankle_deg',
+    ]) {
       if (angles.containsKey('right_$j')) {
         angles[j] = angles['right_$j'];
       } else if (angles.containsKey('left_$j')) {
@@ -3568,9 +3620,11 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
               ? 'Step back or tilt phone down so both feet are visible.'
               : 'Step back so your full body from head to feet fits.';
         } else if (bodyHeight < 0.35) {
-          missingHint = 'Move closer so your full body fills more of the frame.';
+          missingHint =
+              'Move closer so your full body fills more of the frame.';
         } else if (bodyHeight > 0.96) {
-          missingHint = 'Move slightly farther back so head and feet have space.';
+          missingHint =
+              'Move slightly farther back so head and feet have space.';
         }
       case 'one_rm':
         final ex = widget.exercise?.id;
@@ -3579,34 +3633,40 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
             ex == 'biceps_curl' ||
             ex == 'triceps_pushdown';
         if (isUpper) {
-          testVisibilityPassed = hasSide(
-            const ['shoulder', 'elbow', 'wrist'],
-          );
+          testVisibilityPassed = hasSide(const ['shoulder', 'elbow', 'wrist']);
           if (!testVisibilityPassed) {
-            missingHint =
-                'Angle phone side-on so your shoulder, elbow, and wrist are clear.';
+            missingHint = 'Angle phone side-on so your shoulder, elbow, and wrist are clear.';
           }
         } else {
-          testVisibilityPassed = hasSide(
-            const ['shoulder', 'hip', 'knee', 'ankle'],
-          );
+          testVisibilityPassed = hasSide(const [
+            'shoulder',
+            'hip',
+            'knee',
+            'ankle',
+          ]);
           if (!testVisibilityPassed) {
             missingHint =
                 'Place phone side-on showing your hip, knee, and ankle.';
           }
         }
       case 'sit_and_reach':
-        testVisibilityPassed = hasSide(
-          const ['shoulder', 'hip', 'knee', 'ankle', 'wrist'],
-        );
+        testVisibilityPassed = hasSide(const [
+          'shoulder',
+          'hip',
+          'knee',
+          'ankle',
+          'wrist',
+        ]);
         if (!testVisibilityPassed) {
-          missingHint =
-              'Show your side profile from shoulders and straight legs to hands.';
+          missingHint = 'Show your side profile from shoulders and straight legs to hands.';
         }
       case 'ruler_drop':
-        testVisibilityPassed = hasAny(
-          const ['left_wrist', 'right_wrist', 'left_elbow', 'right_elbow'],
-        );
+        testVisibilityPassed = hasAny(const [
+          'left_wrist',
+          'right_wrist',
+          'left_elbow',
+          'right_elbow',
+        ]);
         if (!testVisibilityPassed) {
           missingHint =
               'Keep your catching hand and the ruler clearly inside the frame.';
@@ -3625,10 +3685,10 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
         }
       case 'wall_toss':
         testVisibilityPassed =
-            pt('left_wrist', 0.55) != null &&
-            pt('right_wrist', 0.55) != null;
+            pt('left_wrist', 0.55) != null && pt('right_wrist', 0.55) != null;
         if (!testVisibilityPassed) {
-          missingHint = 'Step back so both hands stay clearly inside the frame.';
+          missingHint =
+              'Step back so both hands stay clearly inside the frame.';
         }
     }
 
@@ -3676,11 +3736,7 @@ class _FitnessCameraScreenState extends State<FitnessCameraScreen>
           );
           posturePassed = false;
         } else if (trunkDeg != null && trunkDeg > 22) {
-          addCue(
-            'back',
-            'warning',
-            'Keep your chest tall and back upright.',
-          );
+          addCue('back', 'warning', 'Keep your chest tall and back upright.');
         }
       } else if (widget.spec.id == 'y_balance') {
         if (hipTiltDeg != null && hipTiltDeg > 12) {
@@ -3775,8 +3831,9 @@ class _AssessmentProgressBar extends StatelessWidget {
                   labels[i],
                   style: TextStyle(
                     fontSize: 10.5,
-                    fontWeight:
-                        i == activeStep ? FontWeight.w700 : FontWeight.w500,
+                    fontWeight: i == activeStep
+                        ? FontWeight.w700
+                        : FontWeight.w500,
                     color: i == activeStep
                         ? AppColors.white
                         : i < activeStep || (i == 1 && verified)
@@ -4010,7 +4067,9 @@ class _PoseSkeletonPainter extends CustomPainter {
 
   bool _isFlagged(String landmark, Map<String, String> flagged, String sev) {
     for (final entry in flagged.entries) {
-      if (entry.value == sev && entry.key.isNotEmpty && landmark.contains(entry.key)) {
+      if (entry.value == sev &&
+          entry.key.isNotEmpty &&
+          landmark.contains(entry.key)) {
         return true;
       }
     }

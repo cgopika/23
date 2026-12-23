@@ -464,6 +464,23 @@ class TestFitnessCatalogAndAlgorithms(unittest.TestCase):
         self.assertTrue(result["detected"])
         self.assertEqual(result["missing_foot_frames"], 2)
 
+    def test_vertical_jump_sequence_ignores_landmark_loss_after_landing(self):
+        observations = self._jump_observations()
+        observations.extend(
+            {
+                "timestamp_ms": index * 50,
+                "landmarks": {},
+                "frame_quality": {"ok": True},
+            }
+            for index in range(len(observations), len(observations) + 8)
+        )
+
+        result = analyze_vertical_jump_sequence(observations)
+
+        self.assertTrue(result["detected"])
+        self.assertEqual(result["missing_foot_frames"], 0)
+        self.assertEqual(result["jump_height_cm"], 15.0)
+
     def test_vertical_jump_sequence_rejects_recording_without_jump(self):
         observations = self._jump_observations()
         for observation in observations:
